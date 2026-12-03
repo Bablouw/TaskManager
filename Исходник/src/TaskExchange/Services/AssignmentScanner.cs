@@ -225,7 +225,8 @@ namespace TaskExchange.Services
                 .Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase))
             {
                 Parameter parameter = FindInstanceOrTypeParameter(document, source, name);
-                string display = parameter?.AsValueString();
+                if (parameter == null) continue;
+                string display = parameter.AsValueString();
                 values[name] = string.IsNullOrWhiteSpace(display)
                     ? ParameterCodec.Display(ParameterCodec.Read(parameter))
                     : display;

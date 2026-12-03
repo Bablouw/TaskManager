@@ -39,23 +39,23 @@ namespace TaskExchange.Services
             if (rows.Count == 0) return report;
             ProjectLedgerData ledger = _storage.ReadLedger();
             var familyService = new FamilyService(_document);
-            var ugoRequests = rows.Select(row =>
+            var ugoRequests = rows.ToDictionary(row => row, row =>
             {
                 ExchangeConfiguration configuration = _settings.Configurations.FirstOrDefault(x => x.Id == row.ConfigurationId)
                     ?? _settings.Configurations.FirstOrDefault();
-                SymbolRule rule = MatchSymbolRule(row, configuration);
+                SymbolRule rule = UgoRuleMatcher.Match(row, configuration);
                 return new AssignmentUgoRequest
                 {
                     Row = row,
                     UgoFamilyName = rule?.SymbolFamilyName ?? string.Empty,
                     UgoTypeName = rule?.SymbolTypeName ?? FamilyService.DefaultUgoTypeName
                 };
-            }).ToList();
+            });
             Dictionary<AssignmentRow, string> ugoTypeNames;
             try
             {
                 // Editing and reloading a family must happen before the project transaction.
-                ugoTypeNames = familyService.EnsureUgoTypes(ugoRequests);
+                ugoTypeNames = familyService.EnsureUgoTypes(ugoRequests.Values);
             }
             catch (Exception ex)
             {
@@ -76,6 +76,7 @@ namespace TaskExchange.Services
                         {
                             FamilySymbol symbol = familyService.FindSymbolExact(ugoTypeNames[row]);
                             if (symbol == null) throw new InvalidOperationException("Не найден тип семейства UNI_Задание.");
+                            familyService.ApplyUgo(symbol, ugoRequests[row]);
                             if (!symbol.IsActive) { symbol.Activate(); _document.Regenerate(); }
 
                             FamilyInstance local = FindLocal(row) as FamilyInstance;
@@ -299,30 +300,6 @@ namespace TaskExchange.Services
                 if (!row.Parameters.TryGetValue(mapping.SourceParameter, out string value)) continue;
                 ParameterCodec.Write(local.LookupParameter(mapping.TargetParameter), value);
             }
-        }
-
-        private static SymbolRule MatchSymbolRule(AssignmentRow row, ExchangeConfiguration configuration)
-        {
-            if (configuration == null) return null;
-            foreach (SymbolRule rule in configuration.SymbolRules)
-            {
-                if (string.IsNullOrWhiteSpace(rule.ParameterName) || string.IsNullOrWhiteSpace(rule.SymbolTypeName)) continue;
-                if (string.IsNullOrWhiteSpace(rule.Value)) continue;
-                if (!row.Parameters.TryGetValue(rule.ParameterName, out string encoded)) continue;
-                string actual = row.RuleValues.TryGetValue(rule.ParameterName, out string display)
-                    ? display : ParameterCodec.Display(encoded);
-                bool matches;
-                switch ((rule.Condition ?? string.Empty).ToLowerInvariant())
-                {
-                    case "равно": matches = string.Equals(actual, rule.Value, StringComparison.OrdinalIgnoreCase); break;
-                    case "не равно": matches = !string.Equals(actual, rule.Value, StringComparison.OrdinalIgnoreCase); break;
-                    case "начинается с": matches = actual.StartsWith(rule.Value ?? string.Empty, StringComparison.OrdinalIgnoreCase); break;
-                    default: matches = actual.IndexOf(rule.Value ?? string.Empty, StringComparison.OrdinalIgnoreCase) >= 0; break;
-                }
-                if (!matches) continue;
-                return rule;
-            }
-            return null;
         }
 
         private AssignmentSnapshot CreateSnapshot(AssignmentRow row, Element local, AssignmentSnapshot previous)

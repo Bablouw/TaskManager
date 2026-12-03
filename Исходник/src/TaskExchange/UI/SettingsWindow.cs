@@ -150,7 +150,8 @@ namespace TaskExchange.UI
             UiTheme.ApplyGrid(_rulesGrid);
             var rulesPanel = new DockPanel();
             rulesPanel.Children.Add(_rulesGrid);
-            var rules = Section("Назначение УГО", rulesPanel, "Правила выбора типоразмера семейства задания");
+            var rules = Section("Назначение УГО", rulesPanel,
+                "Пустое значение для «содержит» — запасное правило, если параметр есть у элемента.");
             Grid.SetRow(rules, 2);
             right.Children.Add(rules);
 
@@ -459,6 +460,13 @@ namespace TaskExchange.UI
                 if (string.IsNullOrWhiteSpace(rule.ParameterName) || string.IsNullOrWhiteSpace(rule.SymbolTypeName))
                 {
                     MessageBox.Show(this, "В каждом правиле УГО выберите параметр и типоразмер.", "Обмен заданиями");
+                    return;
+                }
+                if (string.IsNullOrWhiteSpace(rule.Value) &&
+                    !string.Equals(rule.Condition, "содержит", StringComparison.OrdinalIgnoreCase))
+                {
+                    MessageBox.Show(this, "Заполните значение в правиле УГО для параметра «" + rule.ParameterName + "».",
+                        "Обмен заданиями");
                     return;
                 }
                 List<UgoTypeOption> matches = _ugoTypes.Where(x =>

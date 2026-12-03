@@ -119,10 +119,26 @@ namespace TaskExchange.Services
 
         public Dictionary<AssignmentRow, string> EnsureUgoTypes(IEnumerable<AssignmentUgoRequest> requests)
         {
-            var requested = requests.Where(x => x?.Row != null && !string.IsNullOrWhiteSpace(x.UgoTypeName)).ToList();
-            var result = new Dictionary<AssignmentRow, string>();
+            var requested = requests.ToList();
+            var result = requested.ToDictionary(x => x.Row, x => TaskTypeName(x.Row));
             if (requested.Count == 0) return result;
             Family family = FindFamily() ?? throw new InvalidOperationException("Семейство UNI_Задание не найдено.");
+            var requestsByType = requested.GroupBy(x => result[x.Row], StringComparer.OrdinalIgnoreCase).ToList();
+            foreach (var group in requestsByType)
+            {
+                if (group.Select(x => x.UgoTypeName).Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1 ||
+                    group.Select(x => x.UgoFamilyName).Where(x => !string.IsNullOrWhiteSpace(x))
+                        .Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1)
+                    throw new InvalidOperationException("Для типоразмера «" + group.Key +
+                        "» выбрано несколько УГО. У экземпляров одного типоразмера УГО общее.");
+            }
+
+            var existing = new HashSet<string>(family.GetFamilySymbolIds()
+                .Select(id => _document.GetElement(id)).OfType<FamilySymbol>().Select(x => x.Name),
+                StringComparer.OrdinalIgnoreCase);
+            var missing = requestsByType.Where(group => !existing.Contains(group.Key)).ToList();
+            if (missing.Count == 0) return result;
+
             Document familyDocument = null;
             try
             {
@@ -130,56 +146,71 @@ namespace TaskExchange.Services
                 FamilyManager manager = familyDocument.FamilyManager;
                 FamilyParameter parameter = FindUgoParameter(familyDocument);
                 List<FamilySymbol> available = GetNestedUgoSymbols(familyDocument, parameter);
-                var wanted = new Dictionary<AssignmentUgoRequest, FamilySymbol>();
-                foreach (AssignmentUgoRequest request in requested)
-                {
-                    List<FamilySymbol> matches = available.Where(x =>
-                        string.Equals(x.Name, request.UgoTypeName, StringComparison.OrdinalIgnoreCase) &&
-                        (string.IsNullOrWhiteSpace(request.UgoFamilyName) ||
-                         string.Equals(x.Family.Name, request.UgoFamilyName, StringComparison.OrdinalIgnoreCase))).ToList();
-                    if (matches.Count != 1)
-                        throw new InvalidOperationException("УГО «" + request.UgoTypeName + "» не найдено или неоднозначно в семействе задания.");
-                    wanted[request] = matches[0];
-                }
-
-                var types = manager.Types.Cast<FamilyType>().ToList();
-                bool changed = false;
                 using (var transaction = new Transaction(familyDocument, "Типоразмеры задания по УГО"))
                 {
                     transaction.Start();
-                    foreach (var choice in wanted)
+                    foreach (var group in missing)
                     {
-                        string requestedName = TaskTypeName(choice.Key.Row);
-                        FamilyType target = types.FirstOrDefault(x =>
-                            string.Equals(x.Name, requestedName, StringComparison.OrdinalIgnoreCase));
-                        if (target == null)
-                        {
-                            target = manager.NewType(requestedName);
-                            types.Add(target);
-                            changed = true;
-                        }
-                        manager.CurrentType = target;
-                        if (RevitId.Value(UgoTypeId(target, parameter)) != RevitId.Value(choice.Value.Id))
-                        {
-                            manager.Set(parameter, choice.Value.Id);
-                            changed = true;
-                        }
-                        result[choice.Key.Row] = target.Name;
+                        AssignmentUgoRequest request = group.FirstOrDefault(x => !string.IsNullOrWhiteSpace(x.UgoFamilyName))
+                            ?? group.First();
+                        ElementId ugo = FindUgoId(available, request);
+                        manager.NewType(group.Key);
+                        manager.Set(parameter, ugo);
                     }
-                    transaction.Commit();
+                    if (transaction.Commit() != TransactionStatus.Committed)
+                        throw new InvalidOperationException("Не удалось создать типоразмеры заданий.");
                 }
-                if (changed)
-                {
-                    Family loaded = familyDocument.LoadFamily(_document, new FamilyLoadOptions());
-                    if (loaded == null)
-                        throw new InvalidOperationException("Не удалось обновить семейство UNI_Задание в текущем проекте.");
-                }
+                Family loaded = familyDocument.LoadFamily(_document, new FamilyLoadOptions());
+                if (loaded == null)
+                    throw new InvalidOperationException("Не удалось обновить семейство UNI_Задание в текущем проекте.");
                 return result;
             }
             finally
             {
                 if (familyDocument != null && familyDocument.IsValidObject) familyDocument.Close(false);
             }
+        }
+
+        public void ApplyUgo(FamilySymbol symbol, AssignmentUgoRequest request)
+        {
+            Parameter parameter = symbol.LookupParameter("УГО");
+            if (parameter == null || parameter.StorageType != StorageType.ElementId)
+                throw new InvalidOperationException("В типоразмере UNI_Задание отсутствует параметр «УГО».");
+
+            ElementId ugo = FindUgoId(symbol.Family.GetFamilyTypeParameterValues(parameter.Id)
+                .Select(id => _document.GetElement(id)), request);
+            if (parameter.AsElementId() == ugo) return;
+            if (parameter.IsReadOnly || !parameter.Set(ugo))
+                throw new InvalidOperationException("Не удалось назначить УГО «" + request.UgoTypeName + "».");
+        }
+
+        private static ElementId FindUgoId(IEnumerable<Element> candidates, AssignmentUgoRequest request)
+        {
+            var matches = new List<ElementId>();
+            foreach (Element candidate in candidates)
+            {
+                string familyName;
+                string typeName;
+                if (candidate is NestedFamilyTypeReference nested)
+                {
+                    familyName = nested.FamilyName;
+                    typeName = nested.TypeName;
+                }
+                else if (candidate is FamilySymbol symbol)
+                {
+                    familyName = symbol.FamilyName;
+                    typeName = symbol.Name;
+                }
+                else continue;
+
+                if (string.Equals(typeName, request.UgoTypeName, StringComparison.OrdinalIgnoreCase) &&
+                    (string.IsNullOrWhiteSpace(request.UgoFamilyName) ||
+                     string.Equals(familyName, request.UgoFamilyName, StringComparison.OrdinalIgnoreCase)))
+                    matches.Add(candidate.Id);
+            }
+            if (matches.Count != 1)
+                throw new InvalidOperationException("УГО «" + request.UgoTypeName + "» не найдено или неоднозначно в семействе задания.");
+            return matches[0];
         }
 
         private static FamilyParameter FindUgoParameter(Document familyDocument)
